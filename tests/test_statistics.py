@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 
 import httpx
 import pytest
 import respx
 
+from mcp_cbr_rates import client
 from mcp_cbr_rates.tools import statistics
 
 from .conftest import load_fixture
+
+
+@pytest.fixture(autouse=True)
+def compact_fixture_start(monkeypatch) -> None:
+    monkeypatch.setattr(client, "INFLATION_FROM", date(2025, 10, 1))
 
 
 @pytest.mark.asyncio
@@ -33,8 +40,8 @@ async def test_statistics_combines_all_sources(tool_ctx) -> None:
     assert snap.eur_rate == Decimal("99.1331")
     assert snap.cny_rate == Decimal("12.7843")
     assert snap.key_rate_pct == Decimal("16.00")
-    assert snap.inflation_yoy_pct is not None
-    assert snap.inflation_period is not None
+    assert snap.inflation_yoy_pct == Decimal("10.34")
+    assert snap.inflation_period == "2026-03"
 
 
 @pytest.mark.asyncio

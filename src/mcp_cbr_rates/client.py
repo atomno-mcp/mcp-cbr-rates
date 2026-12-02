@@ -18,6 +18,7 @@ the response models defined in ``schemas.py``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import date, datetime
@@ -42,6 +43,8 @@ CBR_BASE_URL: Final[str] = "https://www.cbr.ru"
 SOAP_URL: Final[str] = f"{CBR_BASE_URL}/DailyInfoWebServ/DailyInfo.asmx"
 INFLATION_URL: Final[str] = f"{CBR_BASE_URL}/hd_base/infl/"
 DEFAULT_TIMEOUT: Final[float] = 15.0
+INFLATION_FROM: Final[date] = date(2013, 9, 17)
+_INFLATION_MAX_BYTES: Final[int] = 1024 * 1024
 
 _RU_MONTHS: Final[dict[str, int]] = {
     "январь": 1,
@@ -114,15 +117,7 @@ def _parse_xml_bytes(payload: bytes) -> ET.Element:
 
 
 class _InflationTableParser(HTMLParser):
-    """Tolerant parser of the single ``<table class="data">`` on the CBR page.
-
-    The expected row shape is:
-    ``[empty | "Дата" | "Ключевая ставка..." | "Инфляция..." | "Цель..."]``
-    (occasionally with extra leading empty cells).
-
-    We accept any row with at least three textual cells where the first cell
-    looks like a Russian "month YYYY" string.
-    """
+    """Keep complete CBR data tables and preserve the positions of empty cells."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -131,7 +126,8 @@ class _InflationTableParser(HTMLParser):
         self._in_cell = False
         self._current_row: list[str] = []
         self._current_cell: list[str] = []
-        self.rows: list[list[str]] = []
+        self._rows: list[list[str]] = []
+        self.tables: list[list[list[str]]] = []
 
     def handle_starttag(
         self, tag: str, attrs: list[tuple[str, str | None]]
@@ -140,6 +136,7 @@ class _InflationTableParser(HTMLParser):
             classes = dict(attrs).get("class") or ""
             if "data" in classes.split():
                 self._in_table = True
+                self._rows = []
         elif self._in_table and tag == "tr":
             self._in_row = True
             self._current_row = []
@@ -150,10 +147,11 @@ class _InflationTableParser(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag == "table" and self._in_table:
             self._in_table = False
+            self.tables.append(self._rows)
         elif tag == "tr" and self._in_row:
             self._in_row = False
             if self._current_row:
-                self.rows.append(self._current_row)
+                self._rows.append(self._current_row)
         elif tag in {"td", "th"} and self._in_cell:
             self._in_cell = False
             self._current_row.append("".join(self._current_cell).strip())
@@ -184,6 +182,63 @@ def _parse_ru_month_year(raw: str) -> tuple[int, int] | None:
     except ValueError:
         return None
     return year, month
+
+
+def _inflation_columns(row: list[str]) -> tuple[int, int] | None:
+    headers = [" ".join(cell.casefold().split()) for cell in row]
+    dates = [i for i, header in enumerate(headers) if header in {"дата", "date"}]
+    values = [
+        i for i, header in enumerate(headers)
+        if header in {"инфляция, % г/г", "инфляция, %", "inflation"}
+    ]
+    if len(dates) == len(values) == 1:
+        return dates[0], values[0]
+    return None
+
+
+def _parse_inflation_html(html: bytes, date_to: date) -> list[dict[str, str]]:
+    parser = _InflationTableParser()
+    try:
+        parser.feed(html.decode("utf-8-sig"))
+        parser.close()
+    except (UnicodeError, ValueError) as exc:
+        raise CbrParseError("invalid CBR inflation HTML") from exc
+
+    tables = [
+        (table[index + 1:], columns)
+        for table in parser.tables
+        for index, row in enumerate(table)
+        if (columns := _inflation_columns(row)) is not None
+    ]
+    if len(tables) != 1 or not tables[0][0]:
+        raise CbrParseError("CBR inflation table contained no recognizable monthly observations")
+
+    rows, (date_col, value_col) = tables[0]
+    observed = {}
+    for row in rows:
+        if len(row) <= max(date_col, value_col):
+            raise CbrParseError("incomplete row in CBR inflation table")
+        period = _parse_ru_month_year(row[date_col])
+        value = row[value_col].removesuffix("%").strip().replace("−", "-")
+        if period is None or not re.fullmatch(r"[+-]?[0-9]+(?:[.,][0-9]+)?", value):
+            raise CbrParseError("invalid monthly observation in CBR inflation table")
+        if period in observed:
+            raise CbrParseError("duplicate month in CBR inflation table")
+        observed[period] = value
+
+    months = sorted(observed)
+    if months[0] != (INFLATION_FROM.year, INFLATION_FROM.month):
+        raise CbrParseError("CBR inflation table did not include the start of the requested range")
+    if months[-1] > (date_to.year, date_to.month) or any(
+        (y2 - y1) * 12 + m2 - m1 != 1
+        for (y1, m1), (y2, m2) in zip(months, months[1:], strict=False)
+    ):
+        raise CbrParseError("CBR inflation table contained an invalid or incomplete monthly range")
+
+    return [
+        {"year": str(year), "month": str(month), "cpi_yoy_pct": observed[year, month]}
+        for year, month in months
+    ]
 
 
 class CbrClient:
@@ -371,51 +426,38 @@ class CbrClient:
                 results.append({"date": dt, "rate": rate})
         return results
 
-    async def fetch_inflation_html(self) -> bytes:
-        """Return the raw HTML of the public CBR inflation summary page."""
-        return await self._get(INFLATION_URL)
+    async def fetch_inflation_html(self, date_to: date | None = None) -> bytes:
+        """Return the bounded HTML for the official history, including its earliest month."""
+        date_to = date_to or date.today()
+        params = {
+            "UniDbQuery.From": INFLATION_FROM.strftime("%d.%m.%Y"),
+            "UniDbQuery.Posted": "True",
+            "UniDbQuery.To": date_to.strftime("%d.%m.%Y"),
+        }
+        try:
+            async with asyncio.timeout(DEFAULT_TIMEOUT):
+                async with self._client.stream("GET", INFLATION_URL, params=params) as response:
+                    if response.status_code == 404:
+                        raise CbrNotFoundError(f"resource not found at {INFLATION_URL}")
+                    if response.status_code != 200:
+                        raise CbrApiError(
+                            f"CBR returned HTTP {response.status_code} for {INFLATION_URL}",
+                            status_code=response.status_code,
+                        )
+                    payload = bytearray()
+                    async for chunk in response.aiter_bytes(chunk_size=8192):
+                        if len(payload) + len(chunk) > _INFLATION_MAX_BYTES:
+                            raise CbrParseError("CBR inflation HTML exceeded the response size limit")
+                        payload.extend(chunk)
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise CbrTimeoutError(f"timeout while requesting {INFLATION_URL}") from exc
+        except httpx.HTTPError as exc:
+            raise CbrApiError(f"transport error for {INFLATION_URL}: {exc}") from exc
+        return bytes(payload)
 
     async def fetch_inflation(
         self,
     ) -> list[dict[str, str]]:
-        """Return monthly inflation observations parsed from the public page.
-
-        The CBR page lists year-over-year inflation in column 'Инфляция, %' for
-        each month back to 2017. We do not attempt to filter — all the rows are
-        returned so the caller can subset by year range.
-        """
-        html = await self.fetch_inflation_html()
-        parser = _InflationTableParser()
-        try:
-            parser.feed(html.decode("utf-8", errors="replace"))
-        except Exception as exc:  # pragma: no cover - parsing edge cases
-            raise CbrParseError(f"failed to parse inflation HTML: {exc}") from exc
-
-        results: list[dict[str, str]] = []
-        for row in parser.rows:
-            cells = [c for c in row if c]
-            if len(cells) < 3:
-                continue
-            month_year = _parse_ru_month_year(cells[0])
-            if month_year is None and len(cells) >= 4:
-                month_year = _parse_ru_month_year(cells[1])
-                value_idx = 3
-            else:
-                value_idx = 2
-            if month_year is None:
-                continue
-            year, month = month_year
-            inflation_text = cells[value_idx] if value_idx < len(cells) else ""
-            inflation_text = re.sub(r"[^\d.,\-]", "", inflation_text)
-            results.append(
-                {
-                    "year": str(year),
-                    "month": str(month),
-                    "cpi_yoy_pct": inflation_text,
-                }
-            )
-        if not results:
-            raise CbrParseError(
-                "CBR inflation table contained no recognizable monthly observations"
-            )
-        return results
+        """Return contiguous monthly YoY data through the most recent published month."""
+        date_to = date.today()
+        return _parse_inflation_html(await self.fetch_inflation_html(date_to), date_to)
